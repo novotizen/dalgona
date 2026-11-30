@@ -31,7 +31,10 @@ BACKTEST_END=""
 BACKTEST_INTERVAL="5m"
 BACKTEST_BALANCE=1000
 PAPER_BALANCE=1000
-PAPER_DURATION=""
+# Paper trading is a long-running loop driven by ctrl-c. For pipeline
+# runs (especially in automation), set a duration cap so stage 5 exits
+# instead of blocking. Default 180s = 3 min of live ticks.
+PAPER_DURATION="${PAPER_DURATION:-180}"
 MARKETS="BTC,SOL,ETH"
 DISCOVER_MARKETS=230
 QUICKNODE_URL="${QUICKNODE_HL_URL:-}"
@@ -80,6 +83,7 @@ while [[ $# -gt 0 ]]; do
         --end)         BACKTEST_END="$2"; shift 2 ;;
         --interval)    BACKTEST_INTERVAL="$2"; shift 2 ;;
         --balance)     BACKTEST_BALANCE="$2"; PAPER_BALANCE="$2"; shift 2 ;;
+        --paper-duration) PAPER_DURATION="$2"; shift 2 ;;
         --keypair)     KEYPAIR="$2"; shift 2 ;;
         --quicknode)   QUICKNODE_URL="$2"; shift 2 ;;
         --min-conf)    MIN_CONFIDENCE="$2"; shift 2 ;;
@@ -191,6 +195,7 @@ if [[ $FROM_STAGE -le 3 && $TO_STAGE -ge 3 ]]; then
     fi
 
     ok "Strategies injected: ${STRATEGIES}"
+
     info "Building Rust binary..."
     cargo build --release 2>&1 | tail -1
     ok "Build complete"
@@ -205,6 +210,36 @@ if [[ -z "$STRATEGIES" && $FROM_STAGE -ge 4 ]]; then
         exit 1
     fi
     info "Using existing strategies: ${STRATEGIES}"
+fi
+
+# Extend MARKETS with each strategy's native primary_market. This used to
+# live inside the stage-3 block, so `--from 4` would silently lose the
+# native markets and re-test on BTC/SOL/ETH only — the one place the
+# strategies were never tuned for. Centralized here so any entry point
+# into stages 4-5 picks them up.
+if [[ -n "$STRATEGIES" ]]; then
+    EXTRA_MARKETS=$(python3 -c "
+import json, sys
+strategies = '${STRATEGIES}'.split(',')
+markets = set()
+for s in strategies:
+    if not s.startswith('blueprint-'):
+        continue
+    cluster_id = s[len('blueprint-'):]
+    try:
+        with open(f'data/blueprints/{cluster_id}.json') as f:
+            bp = json.load(f)
+    except FileNotFoundError:
+        continue
+    pm = (bp.get('primary_market') or '').strip().upper()
+    if pm and pm.replace('-', '').isalnum():
+        markets.add(pm)
+print(','.join(sorted(markets)))
+" 2>/dev/null)
+    if [[ -n "$EXTRA_MARKETS" ]]; then
+        MARKETS=$(echo "$MARKETS,$EXTRA_MARKETS" | tr ',' '\n' | sort -u | grep -v '^$' | tr '\n' ',' | sed 's/,$//')
+        info "Markets (incl. blueprint primaries): ${MARKETS}"
+    fi
 fi
 
 # ═══════════════════════════════════════════════════════════════════
@@ -272,15 +307,21 @@ if [[ $FROM_STAGE -le 5 && $TO_STAGE -ge 5 ]]; then
     info "Strategies: ${STRATEGIES}"
     info "Markets: ${MARKETS}"
     info "Balance: \$${PAPER_BALANCE}"
+    info "Duration cap: ${PAPER_DURATION}s (override with --paper-duration / PAPER_DURATION env)"
     warn "PAPER MODE — no real transactions"
-    info "Press Ctrl+C to stop paper trading and evaluate"
 
-    ./target/release/dalgona \
-        --paper \
-        --strategies "$STRATEGIES" \
-        --markets "$MARKETS" \
-        --paper-balance "$PAPER_BALANCE" \
-        --paper-output data/paper-results
+    # `timeout` sends SIGTERM which the engine catches via ctrl-c handler
+    # and finishes the current tick gracefully before writing results. The
+    # `|| true` lets a non-zero exit (124 on timeout, or upstream API
+    # failures) pass through without aborting the pipeline.
+    timeout --signal=INT "${PAPER_DURATION}" \
+        ./target/release/dalgona \
+            --paper \
+            --strategies "$STRATEGIES" \
+            --markets "$MARKETS" \
+            --paper-balance "$PAPER_BALANCE" \
+            --paper-output data/paper-results \
+        || true
 
     ok "Paper trading session complete"
 

@@ -57,10 +57,12 @@ DEFAULTS = {
 # will trade real money against these values, so silent garbage-in is worse
 # than dropping a cluster.
 SANITY = {
-    # Reject if TP <= SL * this multiplier. Fees + slippage eat ~0.2-0.3%
-    # round-trip on Flash perps, so TP must clear SL by enough margin to
-    # have positive expectancy at break-even win rate.
-    "tp_sl_ratio_min": 1.2,
+    # Reject if TP <= SL * this multiplier. A small (5%) buffer keeps SL>TP
+    # configs out without rejecting trend-following strategies whose median
+    # TP/SL ratio is close to 1 but whose expected value is positive due to
+    # asymmetric winner tails. The source-wallet win-rate gate below catches
+    # the actual unprofitable cases.
+    "tp_sl_ratio_min": 1.05,
     # Hard cap on hold time. Anything above this is almost certainly an
     # outlier or a stuck position rather than an intentional strategy.
     "max_hold_hours_cap": 24.0,
@@ -69,6 +71,12 @@ SANITY = {
     "entry_threshold_pct_cap": 5.0,
     # Floor on TP — sub-fee TPs guarantee bleed even on wins.
     "min_take_profit_pct": 0.15,
+    # Reject clusters whose source wallets didn't actually win — promoting
+    # a coin-flip strategy to backtest is wasted compute. The HL wallets
+    # we scrape are profitable by survivorship, but individual cluster
+    # win rates vary; sub-40% is below the paper-gate threshold even with
+    # generous fee assumptions.
+    "min_source_win_rate": 0.40,
 }
 
 
@@ -130,6 +138,17 @@ def sanity_check(bp: dict, cluster_id: str) -> list:
             f"strategy requires move larger than its own target"
         )
 
+    # Source-wallet win rate filter. Blueprint statistics keep win_rate as
+    # a 0-1 fraction; convert tolerantly if some emitter has used %.
+    win_rate = bp.get("statistical_parameters", {}).get("win_rate", {}).get("median", 0)
+    if win_rate > 1.0:
+        win_rate = win_rate / 100.0
+    if 0 < win_rate < SANITY["min_source_win_rate"]:
+        reasons.append(
+            f"source wallets median win_rate={win_rate * 100:.1f}% below "
+            f"{SANITY['min_source_win_rate'] * 100:.0f}% — replica unlikely to clear paper gate"
+        )
+
     return reasons
 
 
@@ -179,7 +198,9 @@ def blueprint_to_toml(bp: dict, cluster_id: str) -> str:
     L.append(f"# Data-Driven Strategy from {cluster_id}")
     L.append(f"# Source: data/blueprints/{cluster_id}.json")
     L.append(f"# {nw} wallets, {nt} trades, confidence {conf:.2f}")
-    L.append(f"# Market: {market}, Direction: {direction}, Type: {stype} -> {rust_strat}")
+    L.append(
+        f"# Market: {market}, Direction: {direction}, Type: {stype} -> {rust_strat}"
+    )
     L.append(f"[strategy.{section}]")
 
     if rust_strat == "momentum-scalper":
@@ -197,7 +218,11 @@ def blueprint_to_toml(bp: dict, cluster_id: str) -> str:
         L.append(f"max_utilization = 0.9")
     elif rust_strat == "trend-follower":
         L.append(f"breakout_threshold_pct = {max(vel, 0.25)}")
-        L.append(f"confirmation_ticks = 4")
+        # Six consecutive confirmation ticks (was four). At 5m candles that
+        # means 30 min of sustained breakout before entry, instead of 20 —
+        # filters out the noise spikes that produced the 20-30% win rates
+        # in iteration 2.
+        L.append(f"confirmation_ticks = 6")
         L.append(f"min_price_count = 30")
 
     L.append(f"clip_size_usd = {clip}")
@@ -234,12 +259,17 @@ def inject_into_config(cfg_path: str, sections: list, dry_run=False):
         txt = f.read()
 
     # Remove existing auto-generated sections
-    txt = re.sub(
-        r'\n# =+\s*\n#\s*AUTO-GENERATED.*?(?=\n\[risk\]|\Z)',
-        '', txt, flags=re.DOTALL
-    ).rstrip() + "\n"
+    txt = (
+        re.sub(
+            r"\n# =+\s*\n#\s*AUTO-GENERATED.*?(?=\n\[risk\]|\Z)",
+            "",
+            txt,
+            flags=re.DOTALL,
+        ).rstrip()
+        + "\n"
+    )
 
-    now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     block = "\n"
     block += "# " + "=" * 77 + "\n"
     block += f"# AUTO-GENERATED BLUEPRINT STRATEGIES ({now})\n"
@@ -249,9 +279,9 @@ def inject_into_config(cfg_path: str, sections: list, dry_run=False):
     for s in sections:
         block += s
 
-    m = re.search(r'^\[risk\]', txt, re.MULTILINE)
+    m = re.search(r"^\[risk\]", txt, re.MULTILINE)
     if m:
-        txt = txt[:m.start()] + block + "\n" + txt[m.start():]
+        txt = txt[: m.start()] + block + "\n" + txt[m.start() :]
     else:
         txt += block
 
@@ -330,7 +360,9 @@ def main():
         inject_into_config(args.config, sections)
 
     print(f"\nStrategies: {', '.join(names)}")
-    print(f"Next: cargo run -- --backtest --strategies {','.join(names)} --markets BTC,SOL,ETH")
+    print(
+        f"Next: cargo run -- --backtest --strategies {','.join(names)} --markets BTC,SOL,ETH"
+    )
     return names
 
 

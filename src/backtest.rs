@@ -243,6 +243,15 @@ impl BtPosition {
         self.size_usd * self.unrealized_pnl_pct() / 100.0
     }
 
+    /// Unrealized PnL on the LEVERED notional. Real perp PnL is on the
+    /// position notional (collateral × leverage), not on collateral alone.
+    /// Use this in backtest accounting; the bare `unrealized_pnl_usd` is
+    /// kept for backwards compat with existing tests.
+    fn unrealized_pnl_notional_usd(&self) -> f64 {
+        let notional = self.size_usd * self.leverage.max(1.0);
+        notional * self.unrealized_pnl_pct() / 100.0
+    }
+
     fn hold_secs(&self, now_ms: i64) -> u64 {
         ((now_ms - self.open_time_ms).max(0) / 1000) as u64
     }
@@ -256,9 +265,10 @@ impl BtPosition {
         } else if self.peak_price == 0.0 || price < self.peak_price {
             self.peak_price = price;
         }
-        // Accrue borrow fee
+        // Accrue borrow fee on levered notional (matching Flash Trade / PaperEngine)
         let hours = interval_secs / 3600.0;
-        self.accrued_borrow_fee += self.size_usd * self.borrow_rate_hourly * hours;
+        let notional = self.size_usd * self.leverage.max(1.0);
+        self.accrued_borrow_fee += notional * self.borrow_rate_hourly * hours;
     }
 
     #[allow(dead_code)]
@@ -675,24 +685,36 @@ impl BacktestEngine {
                     None
                 };
 
-                let (exit_reason_enum, fill_price): (Option<ExitReason>, f64) = match (intra, strat_exit) {
-                    (Some((reason, px)), _) => (Some(reason), px),
-                    (None, Some(Signal::ExitLong { reason })) if is_long => (Some(reason), close_price),
-                    (None, Some(Signal::ExitShort { reason })) if !is_long => (Some(reason), close_price),
-                    _ => (None, close_price),
-                };
+                let (exit_reason_enum, fill_price): (Option<ExitReason>, f64) =
+                    match (intra, strat_exit) {
+                        (Some((reason, px)), _) => (Some(reason), px),
+                        (None, Some(Signal::ExitLong { reason })) if is_long => {
+                            (Some(reason), close_price)
+                        }
+                        (None, Some(Signal::ExitShort { reason })) if !is_long => {
+                            (Some(reason), close_price)
+                        }
+                        _ => (None, close_price),
+                    };
 
                 if let Some(reason) = exit_reason_enum {
                     let pos = position.take().unwrap();
                     let exit_notional = pos.size_usd * fee_notional_factor;
                     let exit_fee = exit_notional * self.bt_config.fee_rate;
+                    // Gross PnL on the levered notional, not on collateral.
+                    // A 1% price move on a 3x position is a 3% return on the
+                    // collateral; the previous version computed it as 1% and
+                    // understated leveraged performance.
                     let gross_pnl = if pos.is_long {
-                        pos.size_usd * (fill_price - pos.entry_price) / pos.entry_price
+                        exit_notional * (fill_price - pos.entry_price) / pos.entry_price
                     } else {
-                        pos.size_usd * (pos.entry_price - fill_price) / pos.entry_price
+                        exit_notional * (pos.entry_price - fill_price) / pos.entry_price
                     };
                     let total_fees = pos.entry_fee + exit_fee + pos.accrued_borrow_fee;
-                    let net_pnl = gross_pnl - exit_fee - pos.accrued_borrow_fee;
+                    // Net PnL subtracts ALL costs — entry fee, exit fee, and
+                    // accrued borrow. The previous version omitted the entry
+                    // fee, which made net look ~half a fee leg too generous.
+                    let net_pnl = gross_pnl - total_fees;
 
                     let exit_reason_str = match reason {
                         ExitReason::StopLoss => "stop_loss",
@@ -765,8 +787,9 @@ impl BacktestEngine {
 
             // 4) Mark-to-market equity and drawdown — sampled every candle,
             //    not just at trade close, so unrealized losses are visible.
+            //    Equity is on the levered notional minus accrued borrow.
             let unrealized = match &position {
-                Some(p) => p.unrealized_pnl_usd() - p.accrued_borrow_fee,
+                Some(p) => p.unrealized_pnl_notional_usd() - p.accrued_borrow_fee,
                 None => 0.0,
             };
             let mtm_equity = cell_balance + unrealized;
@@ -782,10 +805,7 @@ impl BacktestEngine {
             // 5) Entry-signal generation. Queue for next-open fill; honor the
             //    strategy's direction_bias so the backtest matches what the
             //    live engine would do.
-            if position.is_none()
-                && candle.t >= cooldown_until_ms
-                && pending_entry.is_none()
-            {
+            if position.is_none() && candle.t >= cooldown_until_ms && pending_entry.is_none() {
                 let entry_signal = strat.detect_entry(&snapshot);
                 match entry_signal {
                     Signal::MomentumLong { strength, .. } if bias != "short" => {
@@ -812,9 +832,9 @@ impl BacktestEngine {
             let last_price = pos.current_price;
             let exit_notional = pos.size_usd * fee_notional_factor;
             let exit_fee = exit_notional * self.bt_config.fee_rate;
-            let gross_pnl = pos.unrealized_pnl_usd();
-            let net_pnl = gross_pnl - exit_fee - pos.accrued_borrow_fee;
+            let gross_pnl = pos.unrealized_pnl_notional_usd();
             let total_fees = pos.entry_fee + exit_fee + pos.accrued_borrow_fee;
+            let net_pnl = gross_pnl - total_fees;
 
             // No cell_balance/equity_curve update here: this branch runs
             // after the main loop, so the equity series is already closed

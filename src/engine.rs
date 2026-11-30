@@ -71,9 +71,25 @@ impl ScalperEngine {
         info!("Clip: ${:.0}", self.config.strategy.clip_size_usd);
         info!("Wallet: {}", self.executor.wallet_pubkey());
 
-        // Fetch initial price to seed strategy
+        // Fetch initial price and recent historical candles to seed strategy
         let initial_price = self.flash.get_price(&self.config.flash.market).await?;
         info!("Initial price: ${:.2}", initial_price);
+        let warmup_candles = crate::paper::fetch_warmup_candles(
+            &self.config.flash.market,
+            self.config.agent.poll_interval_secs,
+            150,
+        )
+        .await;
+        if !warmup_candles.is_empty() {
+            info!(
+                "[{}] Seeded {} warmup price points",
+                self.config.flash.market,
+                warmup_candles.len()
+            );
+            for (px, ts) in warmup_candles {
+                self.strategy.push_price(px, ts);
+            }
+        }
         self.strategy.push_price(initial_price, now_ms());
 
         // Fetch real USDC balance for risk manager

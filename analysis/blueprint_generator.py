@@ -184,6 +184,12 @@ def compute_cluster_parameters(profiles: list) -> dict:
             "median_sl_pct": round(_median_or_zero(sl_pcts), 6),
             "p75_tp_pct": round(_percentile_or_zero(tp_pcts, 75), 6),
             "p75_sl_pct": round(_percentile_or_zero(sl_pcts, 75), 6),
+            # Mean captures the long tail of winning trades — important for
+            # trend-followers whose edge is in tail-running winners that the
+            # median exit understates. Stored alongside the median so each
+            # strategy type can pick the right summary statistic.
+            "mean_tp_pct": round(_mean_or_zero(tp_pcts), 6),
+            "mean_sl_pct": round(_mean_or_zero(sl_pcts), 6),
             "num_winning_positions": len(tp_pcts),
             "num_losing_positions": len(sl_pcts),
         },
@@ -309,10 +315,22 @@ def generate_blueprint(
     # latter compounds outliers (one wallet's tail position drags its wallet
     # mean up, then p75 picks that wallet) and produces wildly long holds.
     hold_median = params.get("hold_time", {}).get("position_median_hours", 0)
+
+    # Trend followers' edge lives in the tail of winning trades — most wins
+    # are small, but the meaningful PnL comes from a few that run far. Median
+    # TP truncates exactly that tail, leaving the strategy with negative
+    # expectancy. Use mean TP for trend followers (still a real source-data
+    # statistic, just one that weights outliers). Keep SL at median: cutting
+    # losers fast is universally good, and the SL distribution is tighter.
+    median_tp = tp_sl.get("median_tp_pct", 0)
+    median_sl = tp_sl.get("median_sl_pct", 0)
+    mean_tp = tp_sl.get("mean_tp_pct", median_tp)
+    take_profit_pct = mean_tp if strategy == "trend_follower" else median_tp
+
     exit_conditions = {
         "description": _describe_exit_conditions(strategy, params),
-        "take_profit_pct": tp_sl.get("median_tp_pct", 0),
-        "stop_loss_pct": tp_sl.get("median_sl_pct", 0),
+        "take_profit_pct": take_profit_pct,
+        "stop_loss_pct": median_sl,
         "max_hold_hours": hold_median,
         "trailing_stop": strategy in ("trend_follower",),
     }
@@ -331,9 +349,14 @@ def generate_blueprint(
     n_lose = tp_sl.get("num_losing_positions", 0)
     n_positions = n_win + n_lose
 
+    tp_source = (
+        f"mean of {n_win} winning positions' price ranges"
+        if strategy == "trend_follower"
+        else f"median of {n_win} winning positions' price ranges"
+    )
     parameter_traceability = {
         "clip_size_usd": f"median of {n_wallets} wallet median-fill notionals",
-        "take_profit_pct": f"median of {n_win} winning positions' price ranges",
+        "take_profit_pct": tp_source,
         "stop_loss_pct": f"median of {n_lose} losing positions' price ranges",
         "max_hold_hours": f"position-level median across {n_positions} positions",
         "price_velocity_threshold": f"median TP magnitude across {n_win} winning positions (% units)",

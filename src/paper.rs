@@ -117,6 +117,25 @@ impl PaperEngine {
 
         let initial_price = self.flash.get_price(&self.config.flash.market).await?;
         info!("Initial price: ${:.2}", initial_price);
+
+        // Warm up strategy price buffer with recent HL candles so lookback-based
+        // indicators are ready immediately instead of waiting for N live ticks.
+        let warmup_candles = fetch_warmup_candles(
+            &self.config.flash.market,
+            self.config.agent.poll_interval_secs,
+            150,
+        )
+        .await;
+        if !warmup_candles.is_empty() {
+            info!(
+                "[{}] Seeded {} warmup price points",
+                self.config.flash.market,
+                warmup_candles.len()
+            );
+            for (px, ts) in warmup_candles {
+                self.strategy.push_price(px, ts);
+            }
+        }
         self.strategy.push_price(initial_price, now_ms());
 
         loop {
@@ -297,11 +316,12 @@ impl PaperEngine {
             )
             .await?;
 
+        let notional = clip_usd * leverage;
         let entry_fee = preview
             .entry_fee
             .as_ref()
             .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(clip_usd * FALLBACK_FEE_RATE);
+            .unwrap_or(notional * FALLBACK_FEE_RATE);
 
         let entry_price = preview
             .new_entry_price
@@ -310,7 +330,6 @@ impl PaperEngine {
             .unwrap_or(current_price);
 
         let liq_price = preview.new_liquidation_price.as_deref().unwrap_or("N/A");
-        let notional = clip_usd * leverage;
 
         if let Some(ref err) = preview.err {
             warn!(
@@ -430,7 +449,11 @@ impl PaperEngine {
         };
 
         let total_fees = pos.entry_fee + exit_fee + pos.accrued_borrow_fee;
-        let net_pnl = gross_pnl - exit_fee - pos.accrued_borrow_fee;
+        // Entry fee was already deducted from sim_balance at open, so balance only
+        // changes by (gross_pnl - exit_fee - borrow_fee), while true trade net_pnl
+        // includes all fees (entry + exit + borrow).
+        let balance_delta = gross_pnl - exit_fee - pos.accrued_borrow_fee;
+        let net_pnl = gross_pnl - total_fees;
 
         let hold_mins = pos.inner.hold_duration_secs() as f64 / 60.0;
 
@@ -455,7 +478,7 @@ impl PaperEngine {
         );
 
         // Update simulated balance
-        self.sim_balance += net_pnl;
+        self.sim_balance += balance_delta;
 
         self.risk
             .record_trade_result(net_pnl, total_fees, self.sim_balance);
@@ -496,6 +519,49 @@ impl PaperEngine {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// Fetch recent Hyperliquid candles for a market to warm up strategy price
+/// buffers before the live polling loop starts. Gracefully returns an empty
+/// Vec if the market is Flash-only or the API is unreachable.
+pub(crate) async fn fetch_warmup_candles(
+    market: &str,
+    poll_interval_secs: u64,
+    count: usize,
+) -> Vec<(f64, i64)> {
+    let (interval, interval_ms): (&str, i64) = if poll_interval_secs <= 90 {
+        ("1m", 60_000)
+    } else if poll_interval_secs <= 600 {
+        ("5m", 300_000)
+    } else if poll_interval_secs <= 1800 {
+        ("15m", 900_000)
+    } else {
+        ("1h", 3_600_000)
+    };
+
+    let end_ms = now_ms();
+    let start_ms = end_ms - (count as i64) * interval_ms;
+    let fetcher = crate::backtest::HlCandleFetcher::new();
+    match fetcher
+        .fetch_candles(market, interval, start_ms, end_ms)
+        .await
+    {
+        Ok(candles) => candles
+            .into_iter()
+            .filter_map(|c| {
+                let px = c.c.parse::<f64>().ok()?;
+                if px > 0.0 {
+                    Some((px, c.t_close))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        Err(e) => {
+            debug!("[{}] Warmup candle fetch skipped: {:#}", market, e);
+            Vec::new()
+        }
+    }
 }
 
 // ===========================================================================
@@ -641,10 +707,7 @@ impl CellStats {
             self.loss_count += 1;
         }
 
-        // Update cell balance for drawdown tracking
-        self.cell_balance += pnl - entry_fee; // entry_fee already deducted from balance at open
-        // Actually: at open, we deduct entry_fee from sim_balance. At close, we add net_pnl.
-        // For drawdown tracking, just track cumulative net flow.
+        // Track cumulative net flow for drawdown calculation.
         self.cell_balance = self.net_pnl;
 
         if self.cell_balance > self.peak_cell_balance {
@@ -655,10 +718,7 @@ impl CellStats {
             self.max_drawdown_usd = dd;
         }
 
-        // Avg hold
-        let total_hold: f64 = self.trade_pnls.len() as f64 * self.avg_hold_secs + hold_secs as f64;
-        self.avg_hold_secs = total_hold / (self.trade_pnls.len() as f64 + 1.0);
-        // More accurate running average
+        // Running average hold duration across closed trades.
         self.avg_hold_secs = if self.trade_count == 1 {
             hold_secs as f64
         } else {
@@ -892,8 +952,29 @@ impl MultiPaperEngine {
         );
         warn!("MULTI-PAPER MODE -- no real transactions will be signed");
 
-        // Fetch initial prices for each market
+        // Fetch warmup candles and initial live prices for each market
         for market in &self.markets.clone() {
+            let warmup_candles =
+                fetch_warmup_candles(market, self.config.agent.poll_interval_secs, 150).await;
+            if !warmup_candles.is_empty() {
+                info!(
+                    "[{}] Seeded {} warmup price points",
+                    market,
+                    warmup_candles.len()
+                );
+                for strat_name in &self.strategy_names.clone() {
+                    let key = CellKey {
+                        strategy: strat_name.clone(),
+                        market: market.clone(),
+                    };
+                    if let Some(strat) = self.strategies.get_mut(&key) {
+                        for &(px, ts) in &warmup_candles {
+                            strat.push_price(px, ts);
+                        }
+                    }
+                }
+            }
+
             match self.flash.get_price(market).await {
                 Ok(price) => {
                     info!("[{}] Initial price: ${:.2}", market, price);
@@ -1170,11 +1251,12 @@ impl MultiPaperEngine {
             )
             .await?;
 
+        let notional = clip_usd * leverage;
         let entry_fee = preview
             .entry_fee
             .as_ref()
             .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(clip_usd * MULTI_FALLBACK_FEE_RATE);
+            .unwrap_or(notional * MULTI_FALLBACK_FEE_RATE);
 
         let entry_price = preview
             .new_entry_price
@@ -1183,7 +1265,6 @@ impl MultiPaperEngine {
             .unwrap_or(current_price);
 
         let liq_price = preview.new_liquidation_price.as_deref().unwrap_or("N/A");
-        let notional = clip_usd * leverage;
 
         if let Some(ref err) = preview.err {
             warn!("[{}] Preview returned error: {}", key, err);
@@ -1340,8 +1421,11 @@ impl MultiPaperEngine {
         };
 
         let total_fees = pos.entry_fee + exit_fee + pos.accrued_borrow_fee;
-        // Net PnL = gross_pnl - exit_fee - borrow_fee (entry_fee already deducted from balance at open)
-        let net_pnl = gross_pnl - exit_fee - pos.accrued_borrow_fee;
+        // Entry fee was already deducted from sim_balance at open, so balance only
+        // changes by (gross_pnl - exit_fee - borrow_fee), while true trade net_pnl
+        // includes all fees (entry + exit + borrow).
+        let balance_delta = gross_pnl - exit_fee - pos.accrued_borrow_fee;
+        let net_pnl = gross_pnl - total_fees;
 
         let hold_mins = pos.hold_duration_secs() as f64 / 60.0;
 
@@ -1367,7 +1451,7 @@ impl MultiPaperEngine {
         );
 
         // Update simulated balance
-        self.sim_balance += net_pnl;
+        self.sim_balance += balance_delta;
 
         // Record to shared trade log
         self.trade_log.record(TradeRecord {
@@ -2552,25 +2636,40 @@ mod multi_tests {
         // Verify that both backtest and paper engines create strategies
         // through the same factory function, ensuring code path consistency.
         let available = strategy::available_strategies();
+        let fallback = strategy::StrategyParams {
+            direction_bias: "neutral".to_string(),
+            momentum_threshold_pct: 0.15,
+            lookback_count: 60,
+            scale_in_clips: 1,
+            clip_size_usd: 100.0,
+            max_hold_secs: 1800,
+            take_profit_pct: 2.5,
+            stop_loss_pct: 1.0,
+            trailing_stop_pct: 0.8,
+            trailing_activation_pct: 1.5,
+            cooldown_after_loss_secs: 300,
+            use_native_tp_sl: true,
+        };
 
-        // All strategies should be creatable through the factory
         for name in available {
-            let sub_table = None; // Use defaults
-            let fallback = strategy::StrategyParams {
-                direction_bias: "neutral".to_string(),
-                momentum_threshold_pct: 0.15,
-                lookback_count: 60,
-                scale_in_clips: 1,
-                clip_size_usd: 100.0,
-                max_hold_secs: 1800,
-                take_profit_pct: 2.5,
-                stop_loss_pct: 1.0,
-                trailing_stop_pct: 0.8,
-                trailing_activation_pct: 1.5,
-                cooldown_after_loss_secs: 300,
-                use_native_tp_sl: true,
-            };
-            let result = strategy::create_strategy_from_config(name, sub_table, fallback);
+            if let Some(cluster_id) = name.strip_prefix("blueprint-")
+                && cluster_id.starts_with("cluster-")
+            {
+                let bp_path = std::path::Path::new("data/blueprints")
+                    .join(format!("{}.json", cluster_id));
+                if !bp_path.exists() {
+                    // Cluster IDs beyond the currently generated set should fail cleanly.
+                    let err = strategy::create_strategy_from_config(name, None, fallback.clone());
+                    assert!(
+                        err.is_err(),
+                        "Missing blueprint '{}' should return an error",
+                        name
+                    );
+                    continue;
+                }
+            }
+
+            let result = strategy::create_strategy_from_config(name, None, fallback.clone());
             assert!(
                 result.is_ok(),
                 "Strategy '{}' should be creatable via factory: {:?}",
@@ -2580,5 +2679,45 @@ mod multi_tests {
             let strat = result.unwrap();
             assert_eq!(strat.name(), *name, "Strategy name should match");
         }
+    }
+
+    #[test]
+    fn test_cell_stats_avg_hold_secs_three_trades() {
+        let mut stats = CellStats {
+            strategy: "test".to_string(),
+            market: "SOL".to_string(),
+            ..Default::default()
+        };
+        stats.record_trade(5.0, 0.1, 0.1, 0.0, 300);
+        stats.record_trade(3.0, 0.1, 0.1, 0.0, 120);
+        stats.record_trade(-1.0, 0.1, 0.1, 0.0, 180);
+
+        // (300 + 120 + 180) / 3 = 200.0
+        assert!(
+            (stats.avg_hold_secs - 200.0).abs() < 1e-6,
+            "Expected avg_hold_secs=200.0, got {}",
+            stats.avg_hold_secs
+        );
+    }
+
+    #[test]
+    fn test_cell_stats_gross_net_fee_identity() {
+        let mut stats = CellStats {
+            strategy: "test".to_string(),
+            market: "SOL".to_string(),
+            ..Default::default()
+        };
+        let gross = 10.0;
+        let entry_fee = 0.5;
+        let exit_fee = 0.5;
+        let borrow_fee = 0.1;
+        let total_fees = entry_fee + exit_fee + borrow_fee;
+        let net_pnl = gross - total_fees;
+
+        stats.record_trade(net_pnl, entry_fee, exit_fee, borrow_fee, 600);
+        assert!((stats.gross_pnl - gross).abs() < 1e-9);
+        assert!((stats.total_fees - total_fees).abs() < 1e-9);
+        assert!((stats.net_pnl - net_pnl).abs() < 1e-9);
+        assert!(((stats.gross_pnl - stats.total_fees) - stats.net_pnl).abs() < 1e-9);
     }
 }

@@ -53,8 +53,10 @@ def evaluate_backtest(results_path="data/backtest-results/summary.json"):
     passed = []
     failed = []
 
-    print(f"\n{'Strategy':<30} {'Market':<8} {'Trades':>6} {'WinR%':>6} "
-          f"{'Sharpe':>7} {'NetPnL':>10} {'Result':<8}")
+    print(
+        f"\n{'Strategy':<30} {'Market':<8} {'Trades':>6} {'WinR%':>6} "
+        f"{'Sharpe':>7} {'NetPnL':>10} {'Result':<8}"
+    )
     print("-" * 85)
 
     for cell in cells:
@@ -78,8 +80,10 @@ def evaluate_backtest(results_path="data/backtest-results/summary.json"):
 
         ok = len(reasons) == 0
         tag = "PASS" if ok else "FAIL"
-        print(f"{name:<30} {market:<8} {trades:>6} {wr:>5.1f}% "
-              f"{sharpe:>7.2f} ${net:>9.2f} {tag:<8}")
+        print(
+            f"{name:<30} {market:<8} {trades:>6} {wr:>5.1f}% "
+            f"{sharpe:>7.2f} ${net:>9.2f} {tag:<8}"
+        )
 
         if ok:
             passed.append(key)
@@ -114,8 +118,10 @@ def evaluate_paper(results_path="data/paper-results/summary.json"):
     passed = []
     failed = []
 
-    print(f"\n{'Strategy':<30} {'Market':<8} {'Trades':>6} {'WinR%':>6} "
-          f"{'Sharpe':>7} {'NetPnL':>10} {'Fees':>8} {'Result':<8}")
+    print(
+        f"\n{'Strategy':<30} {'Market':<8} {'Trades':>6} {'WinR%':>6} "
+        f"{'Sharpe':>7} {'NetPnL':>10} {'Fees':>8} {'Result':<8}"
+    )
     print("-" * 95)
 
     for cell in results:
@@ -140,8 +146,10 @@ def evaluate_paper(results_path="data/paper-results/summary.json"):
 
         ok = len(reasons) == 0
         tag = "PASS" if ok else "FAIL"
-        print(f"{name:<30} {market:<8} {trades:>6} {wr:>5.1f}% "
-              f"{sharpe:>7.2f} ${net:>9.2f} ${fees:>7.2f} {tag:<8}")
+        print(
+            f"{name:<30} {market:<8} {trades:>6} {wr:>5.1f}% "
+            f"{sharpe:>7.2f} ${net:>9.2f} ${fees:>7.2f} {tag:<8}"
+        )
 
         if ok:
             passed.append(key)
@@ -161,6 +169,7 @@ def update_pipeline_state(stage, passed, failed):
             state = json.load(f)
 
     from datetime import datetime, timezone
+
     now = datetime.now(timezone.utc).isoformat()
 
     for key in passed:
@@ -181,10 +190,24 @@ def update_pipeline_state(stage, passed, failed):
         if strat not in state:
             state[strat] = {"discovered_at": now}
         if stage == "backtest":
+            # A strategy is promoted if ANY (strategy, market) cell passes.
+            # Without this guard, a single failing cell would overwrite the
+            # `True` flag set in the passed-loop above and silently demote
+            # the strategy. Same logic for the paper gate.
+            if state[strat].get("backtest_passed"):
+                # Record per-market failure reasons for diagnostics but keep
+                # the overall pass status.
+                state[strat].setdefault("backtest_partial_fail_reasons", {})[key] = (
+                    reasons
+                )
+                continue
             state[strat]["backtest_passed"] = False
             state[strat]["backtest_fail_reasons"] = reasons
             state[strat]["stage"] = "backtest_failed"
         elif stage == "paper":
+            if state[strat].get("paper_passed"):
+                state[strat].setdefault("paper_partial_fail_reasons", {})[key] = reasons
+                continue
             state[strat]["paper_passed"] = False
             state[strat]["paper_fail_reasons"] = reasons
             state[strat]["stage"] = "paper_failed"
@@ -225,7 +248,9 @@ def main():
             print(f"Strategies ready for live: {', '.join(strats)}")
             print(f"Review data/pipeline-state.json then run:")
             s = ",".join(strats)
-            print(f"  cargo run -- --strategies {s} --markets SOL --keypair ~/.config/solana/id.json")
+            print(
+                f"  cargo run -- --strategies {s} --markets SOL --keypair ~/.config/solana/id.json"
+            )
         return 0
     else:
         print("\nNo strategies passed the gate.")

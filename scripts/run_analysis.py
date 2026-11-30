@@ -8,6 +8,7 @@ Usage:
     python scripts/run_analysis.py
 """
 
+import glob
 import json
 import os
 import sys
@@ -20,41 +21,66 @@ os.chdir(PROJECT_ROOT)
 from analysis.cluster_analysis import analyze_clusters, save_results
 from analysis.blueprint_generator import generate_all_blueprints
 
+
+def _purge_stale_blueprints(blueprint_dir: str) -> int:
+    """Remove cluster-NNN.json files from previous runs.
+
+    Cluster IDs are positional within an analysis run. If a previous run
+    produced clusters 1..10 and the current run yields only 1..3, the old
+    files 4..10 would otherwise survive on disk and sneak into the inject
+    stage with stale parameters. Always start from a clean slate.
+    """
+    stale = sorted(glob.glob(os.path.join(blueprint_dir, "cluster-*.json")))
+    for path in stale:
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            print(f"  ! could not delete {path}: {exc}")
+    return len(stale)
+
+
 def main():
     print("=== Python Poaching & Cluster Analysis Pipeline ===")
-    
+
     # Target directories
     os.makedirs("data/reports", exist_ok=True)
     os.makedirs("data/blueprints", exist_ok=True)
-    
+
     input_file = "data/wallets-hl.json"
     if not os.path.exists(input_file):
         print(f"Error: {input_file} not found. Please run discovery first.")
         sys.exit(1)
-        
+
     print(f"Loading scraped wallets from {input_file}...")
     with open(input_file, "r") as f:
         wallets_data = json.load(f)
-        
+
     print(f"Loaded {len(wallets_data)} wallets.")
-    
+
+    removed = _purge_stale_blueprints("data/blueprints")
+    if removed:
+        print(f"Purged {removed} stale blueprint file(s) from data/blueprints/")
+
     print("Clustering wallets by strategy similarity and metrics...")
     results = analyze_clusters(wallets_data)
-    
+
     print("Saving cluster report...")
     save_results(results, "data/reports/clusters-report.json")
     print("Report saved to data/reports/clusters-report.json")
-    
+
     print("Generating statistical strategy blueprints...")
     blueprints = generate_all_blueprints(
-        results["clusters"], 
-        results["profiles"], 
-        "data/blueprints"
+        results["clusters"], results["profiles"], "data/blueprints"
     )
-    
-    print(f"Pipeline complete! Generated {len(blueprints)} blueprints in data/blueprints/")
+
+    print(
+        f"Pipeline complete! Generated {len(blueprints)} blueprints in data/blueprints/"
+    )
     for bp in blueprints:
-        print(f"  - {bp['source_cluster_id']}: {bp['strategy_name']} (wallets: {bp['sample_size']['wallets']}, confidence: {bp['confidence_score']:.2f})")
+        print(
+            f"  - {bp['source_cluster_id']}: {bp['strategy_name']} (wallets: {bp['sample_size']['wallets']}, confidence: {bp['confidence_score']:.2f})"
+        )
+
 
 if __name__ == "__main__":
     main()
